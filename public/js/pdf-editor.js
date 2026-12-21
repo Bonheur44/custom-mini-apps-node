@@ -1,5 +1,5 @@
 import * as pdfjsLib from '/vendor/pdfjs/pdf.mjs';
-import { PDFDocument, EncryptedPDFError, degrees } from '/vendor/pdf-lib/pdf-lib.esm.js';
+import { PDFDocument, degrees } from '/vendor/pdf-lib/pdf-lib.esm.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.mjs';
 
@@ -852,7 +852,8 @@ async function copySourcePages(output, source, indices) {
         try {
             return await output.copyPages(await getPdfLibDoc(source), indices);
         } catch (e) {
-            if (!(e instanceof EncryptedPDFError)) throw e;
+            // pdf-lib's ES5 build breaks `instanceof` (and `name`) for its errors, so match the message.
+            if (!/is encrypted/i.test(e?.message ?? '')) throw e;
             source.rasterize = true;
         }
     }
