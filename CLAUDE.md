@@ -77,7 +77,11 @@ self-contained ESM builds). Tesseract is the exception: `ocr.js` imports `tesser
 jsDelivr, and its worker, WebAssembly core and `fra` model come from that library's default
 CDNs — self-hosting would mean serving ~20 MB of variants. `pdf-editor.js` is the Laravel
 `resources/js/pdf-editor.js` with its imports rewritten to those `/vendor/` paths and the worker
-URL hard-coded; the rest is identical, so `diff` against the Laravel copy checks the port.
+URL hard-coded, plus one deliberate addition: `copySourcePages()`/`rasterizePages()`. pdf-lib
+cannot decrypt, but pdf.js opens owner-password-only PDFs, so on `EncryptedPDFError` the export
+renders those pages with pdf.js and embeds them as JPEGs (never use `ignoreEncryption` — it
+copies still-encrypted streams into a corrupt file). Otherwise the file is identical, so `diff`
+against the Laravel copy checks the port; port that addition back when touching export.
 
 **HTML → PDF** (`src/services/htmlToPdf.js`) reproduces the Laravel Browsershot path: 1280px
 viewport, `screen` media, white `<html>` background, and for `layout=continuous` a single page

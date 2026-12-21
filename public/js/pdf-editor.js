@@ -1,5 +1,5 @@
 import * as pdfjsLib from '/vendor/pdfjs/pdf.mjs';
-import { PDFDocument, degrees } from '/vendor/pdf-lib/pdf-lib.esm.js';
+import { PDFDocument, EncryptedPDFError, degrees } from '/vendor/pdf-lib/pdf-lib.esm.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.mjs';
 
@@ -44,7 +44,7 @@ const previewScroll = document.getElementById('preview-scroll');
 const previewCanvas = document.getElementById('preview-canvas');
 
 /**
- * @typedef {{ name: string, bytes: Uint8Array, pdfjsDoc: import('pdfjs-dist').PDFDocumentProxy, loadingTask: import('pdfjs-dist').PDFDocumentLoadingTask, numPages: number, pdfLibDocPromise: Promise<PDFDocument> | null }} Source
+ * @typedef {{ name: string, bytes: Uint8Array, pdfjsDoc: import('pdfjs-dist').PDFDocumentProxy, loadingTask: import('pdfjs-dist').PDFDocumentLoadingTask, numPages: number, pdfLibDocPromise: Promise<PDFDocument> | null, rasterize?: boolean }} Source
  * @typedef {{ id: string, sourceId: string, pageIndexInSource: number, rotation: number }} Page
  */
 
@@ -810,10 +810,62 @@ async function getPdfLibDoc(source) {
     return source.pdfLibDocPromise;
 }
 
+// Longest side, in canvas pixels, of a page rasterized for an encrypted source (≈ 200 dpi on A4).
+const RASTER_MAX_SIDE = 2400;
+const RASTER_JPEG_QUALITY = 0.92;
+
+/** Set by copySourcePages when an encrypted source had to be rasterized during the current export. */
+let usedRaster = false;
+
+/**
+ * pdf-lib cannot decrypt, and `ignoreEncryption` would copy still-encrypted streams into a broken
+ * file. pdf.js opens PDFs that only have an owner password (empty user password), so for those
+ * sources each requested page is rendered by pdf.js and embedded as a JPEG: the output is
+ * readable but loses selectable text and vectors.
+ * @returns {Promise<PDFDocument>} one page per entry of `indices`, in that order.
+ */
+async function rasterizePages(source, indices) {
+    const doc = await PDFDocument.create();
+    for (const index of indices) {
+        const pdfPage = await source.pdfjsDoc.getPage(index + 1);
+        const size = pdfPage.getViewport({ scale: 1 });
+        const scale = Math.min(2.5, RASTER_MAX_SIDE / Math.max(size.width, size.height));
+        const viewport = pdfPage.getViewport({ scale });
+
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.ceil(viewport.width);
+        canvas.height = Math.ceil(viewport.height);
+        await pdfPage.render({ canvasContext: canvas.getContext('2d'), viewport, background: '#ffffff' }).promise;
+
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', RASTER_JPEG_QUALITY));
+        const image = await doc.embedJpg(new Uint8Array(await blob.arrayBuffer()));
+        // Size in PDF points; the image already carries the page's intrinsic /Rotate.
+        doc.addPage([size.width, size.height]).drawImage(image, { x: 0, y: 0, width: size.width, height: size.height });
+        canvas.width = canvas.height = 0;
+    }
+    return doc;
+}
+
+/** Copies the given source pages into `output`, rasterizing them when the source is encrypted. */
+async function copySourcePages(output, source, indices) {
+    if (!source.rasterize) {
+        try {
+            return await output.copyPages(await getPdfLibDoc(source), indices);
+        } catch (e) {
+            if (!(e instanceof EncryptedPDFError)) throw e;
+            source.rasterize = true;
+        }
+    }
+    const rasterDoc = await rasterizePages(source, indices);
+    usedRaster = true;
+    return output.copyPages(rasterDoc, indices.map((_, i) => i));
+}
+
 exportBtn.addEventListener('click', async () => {
     if (totalPages() === 0) return;
 
     setLoading(true, 'Génération du PDF…');
+    usedRaster = false;
     try {
         const output = await PDFDocument.create();
 
@@ -827,9 +879,8 @@ exportBtn.addEventListener('click', async () => {
         const copiedByPageId = new Map();
         for (const [sourceId, entries] of bySource) {
             const source = state.sources.get(sourceId);
-            const pdfLibDoc = await getPdfLibDoc(source);
             const indices = entries.map((e) => e.page.pageIndexInSource);
-            const copiedPages = await output.copyPages(pdfLibDoc, indices);
+            const copiedPages = await copySourcePages(output, source, indices);
             entries.forEach((e, i) => copiedByPageId.set(e.page.id, copiedPages[i]));
         }
 
@@ -856,6 +907,9 @@ exportBtn.addEventListener('click', async () => {
         URL.revokeObjectURL(url);
 
         showToast(`PDF généré : ${pageCount} page${pageCount > 1 ? 's' : ''}.`, 'success', false);
+        if (usedRaster) {
+            showToast('Un des fichiers est protégé : ses pages ont été converties en images (texte non sélectionnable).', 'info', false);
+        }
     } catch (e) {
         showToast(`La génération du PDF a échoué : ${e.message}`);
     } finally {
